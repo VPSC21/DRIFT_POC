@@ -1,11 +1,19 @@
+# Virtual env
 venv/
+
+# Python caches
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-.cache/
-.logs/
+
+# Project artifacts
+artifacts/
 predicted_alerts.jsonl
 predicted_alerts_high.jsonl
-artifacts/
-git rm -r --cached venv
+
+# IDE
+.vscode/
+
+# Env files
+.env
