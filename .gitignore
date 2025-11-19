@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.cache/
+.logs/
+predicted_alerts.jsonl
+predicted_alerts_high.jsonl
+artifacts/
+git rm -r --cached venv
