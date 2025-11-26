@@ -8,3 +8,4 @@ joblib
 sentence-transformers
 openai
 python-dotenv
+requests

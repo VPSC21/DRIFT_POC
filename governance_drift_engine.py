@@ -1,7 +1,7 @@
 # governance_drift_engine.py
-# FULL SELF-CONTAINED DRIFT ENGINE
+# FULL SELF-CONTAINED DRIFT ENGINE (CLOUD-FRIENDLY)
 # - trains TF-IDF + RandomForest (if artifacts missing)
-# - computes embedding drift using all-MiniLM-L6-v2
+# - computes embedding drift using OpenAI embeddings (text-embedding-3-small)
 # - calls OpenAI (gpt-4o / gpt-4o-mini)
 # - returns final combined JSON
 
@@ -18,12 +18,10 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
 from sklearn.preprocessing import MultiLabelBinarizer
 from sklearn.model_selection import train_test_split
-from sentence_transformers import SentenceTransformer
 from openai import OpenAI
 
 from dotenv import load_dotenv
 load_dotenv()
-
 
 RANDOM_SEED = 42
 random.seed(RANDOM_SEED)
@@ -183,7 +181,7 @@ def predict_alert(window_text, skipped, emergency, after_hours):
 
         try:
             class_probs = [float(p[0][1]) if p.shape[1] > 1 else float(p[0][0]) for p in proba]
-        except:
+        except Exception:
             class_probs = [float(p[0]) for p in proba]
 
         label_probs = list(zip(mlb.classes_, class_probs))
@@ -192,7 +190,7 @@ def predict_alert(window_text, skipped, emergency, after_hours):
         for lbl, p in label_probs:
             if p > 0.15:
                 causes.append(lbl)
-                cause_conf[lbl] = round(p,3)
+                cause_conf[lbl] = round(p, 3)
     else:
         txt = window_text.lower()
         if "skip" in txt: causes.append("approval_bypass")
@@ -204,10 +202,10 @@ def predict_alert(window_text, skipped, emergency, after_hours):
         recs += RECOMM_MAP.get(c, [])
 
     avg_conf = float(np.mean(list(cause_conf.values()))) if cause_conf else 0.55
-    overall_conf = round(max(0, min(1, 0.3*(1-pred_drift) + 0.7*avg_conf)), 3)
+    overall_conf = round(max(0, min(1, 0.3 * (1 - pred_drift) + 0.7 * avg_conf)), 3)
 
     return {
-        "drift_score": round(pred_drift,4),
+        "drift_score": round(pred_drift, 4),
         "root_causes": causes,
         "recommended_actions": recs,
         "confidence": overall_conf
@@ -215,36 +213,51 @@ def predict_alert(window_text, skipped, emergency, after_hours):
 
 
 # ----------------------------------------------------------------------------------------------------
-# STEP 3 — EMBEDDING DRIFT
+# STEP 3 — EMBEDDING DRIFT (OpenAI embeddings — no local MiniLM)
 # ----------------------------------------------------------------------------------------------------
 
-print("Loading embedding model (first time may download files)...")
-embedder = SentenceTransformer("all-MiniLM-L6-v2")
-print("✔ Embedding model loaded")
-
+EMBEDDING_MODEL = "text-embedding-3-small"
 
 def get_embedding(text: str):
-    return embedder.encode([text], show_progress_bar=False)[0]
+    """
+    Compute embedding using OpenAI embeddings API.
+    This replaces local SentenceTransformer (MiniLM) so it's light for Render.
+    """
+    resp = client.embeddings.create(
+        model=EMBEDDING_MODEL,
+        input=text
+    )
+    emb = resp.data[0].embedding
+    return np.array(emb, dtype=np.float32)
 
 
 def cosine_similarity(a, b):
     denom = np.linalg.norm(a) * np.linalg.norm(b)
     if denom == 0:
-        return 0
+        return 0.0
     return float(np.dot(a, b) / denom)
 
 
 def compute_baseline_embedding():
+    """
+    Computes (or loads) baseline embedding by averaging OpenAI embeddings
+    for all historical window_text rows in CSV.
+    """
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
 
     if os.path.exists(BASELINE_FILE):
         print("✔ Loaded cached baseline embedding")
         return np.load(BASELINE_FILE)
 
-    print("Computing baseline embedding...")
-    df = pd.read_csv(CSV)
+    print("Computing baseline embedding with OpenAI embeddings...")
+    if not Path(CSV).exists():
+        # If CSV missing, reuse synthetic generator
+        df = create_synthetic_csv(CSV)
+    else:
+        df = pd.read_csv(CSV)
 
-    embeddings = [get_embedding(txt) for txt in df["window_text"].astype(str).tolist()]
+    texts = df["window_text"].astype(str).tolist()
+    embeddings = [get_embedding(txt) for txt in texts]
     baseline = np.mean(np.array(embeddings), axis=0)
 
     np.save(BASELINE_FILE, baseline)
@@ -254,11 +267,12 @@ def compute_baseline_embedding():
 
 def embedding_drift_score(current_emb, baseline_emb):
     sim = cosine_similarity(current_emb, baseline_emb)
-    return max(0, min(1, 1 - sim))
+    # Convert similarity to drift score in [0,1]
+    return max(0.0, min(1.0, 1.0 - sim))
 
 
 # ----------------------------------------------------------------------------------------------------
-# STEP 4 — CALL OPENAI (instead of Ollama)
+# STEP 4 — CALL OPENAI (Chat Completion)
 # ----------------------------------------------------------------------------------------------------
 
 def call_llm(window_text, drift_score, causes, actions, confidence):
@@ -319,14 +333,18 @@ Return STRICT JSON only, in this structure:
 
 def analyze_governance_window(window_text, skipped, emergency, after_hours):
 
+    # 1) ML regression + multi-label classification
     ml = predict_alert(window_text, skipped, emergency, after_hours)
 
+    # 2) Embedding drift using OpenAI embeddings
     current_emb = get_embedding(window_text)
     baseline_emb = compute_baseline_embedding()
     emb_drift = embedding_drift_score(current_emb, baseline_emb)
 
+    # 3) Combine ML + embedding drift
     combined_drift = max(ml["drift_score"], emb_drift)
 
+    # 4) Call LLM for final JSON
     llm_json = call_llm(
         window_text,
         drift_score=combined_drift,
@@ -335,6 +353,7 @@ def analyze_governance_window(window_text, skipped, emergency, after_hours):
         confidence=ml["confidence"]
     )
 
+    # 5) Attach extra debug / meta fields
     llm_json["ml_drift_score"] = ml["drift_score"]
     llm_json["embedding_drift_score"] = round(emb_drift, 4)
     llm_json["combined_drift_score"] = round(combined_drift, 4)
@@ -349,7 +368,7 @@ def analyze_governance_window(window_text, skipped, emergency, after_hours):
 if __name__ == "__main__":
     sample = "TL approver skipped in 12% of changes. 6 emergency CAB misses. After-hours approvals increased by 10%."
 
-    print("\nRunning full governance drift engine (OpenAI)...\n")
+    print("\nRunning full governance drift engine (OpenAI-only embeddings)...\n")
     result = analyze_governance_window(sample, 12, 6, 10)
 
     print("\nFinal Result:\n")
